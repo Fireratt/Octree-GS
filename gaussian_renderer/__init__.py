@@ -8,12 +8,15 @@
 #
 # For inquiries contact  george.drettakis@inria.fr
 #
+from time import perf_counter
+
 import torch
 from einops import repeat
 
 import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from scene.gaussian_model import GaussianModel
+from utils.profiling import stage
 
 def build_rotation(r):
     norm = torch.sqrt(
@@ -40,7 +43,7 @@ def build_rotation(r):
     R[:, 2, 2] = 1 - 2 * (x * x + y * y)
     return R
 
-def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False,  ape_code=-1):
+def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, ape_code=-1, profile=None):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
         visible_mask = torch.ones(pc.get_anchor.shape[0], dtype=torch.bool, device = pc.get_anchor.device)
@@ -90,10 +93,8 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
             appearance = pc.get_appearance(camera_indicies)
             
     # get offset's opacity
-    if pc.add_opacity_dist:
-        neural_opacity = pc.get_opacity_mlp(cat_local_view) # [N, k]
-    else:
-        neural_opacity = pc.get_opacity_mlp(cat_local_view_wodist)
+    with stage(profile, "opacity_mlp"):
+        neural_opacity = pc.get_opacity_mlp(cat_local_view if pc.add_opacity_dist else cat_local_view_wodist)
     
     if pc.dist2level=="progressive":
         prog = pc._prog_ratio[visible_mask]
@@ -110,34 +111,33 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     opacity = neural_opacity[mask]
 
     # get offset's color
+    color_input = cat_local_view if pc.add_color_dist else cat_local_view_wodist
     if pc.appearance_dim > 0:
-        if pc.add_color_dist:
-            color = pc.get_color_mlp(torch.cat([cat_local_view, appearance], dim=1))
-        else:
-            color = pc.get_color_mlp(torch.cat([cat_local_view_wodist, appearance], dim=1))
-    else:
-        if pc.add_color_dist:
-            color = pc.get_color_mlp(cat_local_view)
-        else:
-            color = pc.get_color_mlp(cat_local_view_wodist)
+        color_input = torch.cat([color_input, appearance], dim=1)
+    with stage(profile, "color_mlp"):
+        color = pc.get_color_mlp(color_input)
+    del color_input
     color = color.reshape([anchor.shape[0]*pc.n_offsets, 3])# [mask]
 
     # get offset's cov
-    if pc.add_cov_dist:
-        scale_rot = pc.get_cov_mlp(cat_local_view)
-    else:
-        scale_rot = pc.get_cov_mlp(cat_local_view_wodist)
+    with stage(profile, "cov_mlp"):
+        scale_rot = pc.get_cov_mlp(cat_local_view if pc.add_cov_dist else cat_local_view_wodist)
     scale_rot = scale_rot.reshape([anchor.shape[0]*pc.n_offsets, 7]) # [mask]
     
     # offsets
     offsets = grid_offsets.view([-1, 3]) # [mask]
     
     # combine for parallel masking
-    concatenated = torch.cat([grid_scaling, anchor], dim=-1)
-    concatenated_repeated = repeat(concatenated, 'n (c) -> (n k) (c)', k=pc.n_offsets)
-    concatenated_all = torch.cat([concatenated_repeated, color, scale_rot, offsets], dim=-1)
-    masked = concatenated_all[mask]
-    scaling_repeat, repeat_anchor, color, scale_rot, offsets = masked.split([6, 3, 3, 7, 3], dim=-1)
+    with stage(profile, "pack", peak_device=anchor.device):
+        concatenated = torch.cat([grid_scaling, anchor], dim=-1)
+        concatenated_repeated = repeat(concatenated, 'n (c) -> (n k) (c)', k=pc.n_offsets)
+        concatenated_all = torch.cat([concatenated_repeated, color, scale_rot, offsets], dim=-1)
+        with stage(profile, "pack_index"):
+            masked = concatenated_all[mask]
+        scaling_repeat, repeat_anchor, color, scale_rot, offsets = masked.split([6, 3, 3, 7, 3], dim=-1)
+    if profile:
+        profile.record_pack(pc.get_anchor.shape[0], pc.n_offsets, mask, concatenated,
+                            concatenated_repeated, concatenated_all, masked)
     
     # post-process cov
     scaling = scaling_repeat[:,3:] * torch.sigmoid(scale_rot[:,:3]) # * (1+torch.sigmoid(repeat_dist))
@@ -152,7 +152,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     else:
         return xyz, color, opacity, scaling, rot
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier=1.0, visible_mask=None, retain_grad=False, ape_code=-1):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier=1.0, visible_mask=None, retain_grad=False, ape_code=-1, profile=None):
     """
     Render the scene. 
     
@@ -161,70 +161,100 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
     is_training = pc.get_color_mlp.training
         
-    if is_training:
-        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
-    else:
-        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, ape_code=ape_code)
+    with stage(profile, "mlp"):
+        if is_training:
+            xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(
+                viewpoint_camera, pc, visible_mask, is_training=True, profile=profile)
+        else:
+            xyz, color, opacity, scaling, rot = generate_neural_gaussians(
+                viewpoint_camera, pc, visible_mask, ape_code=ape_code, profile=profile)
 
-    # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
-    screenspace_points = torch.zeros_like(xyz, dtype=pc.get_anchor.dtype, requires_grad=True, device="cuda") + 0
-    if retain_grad:
-        try:
-            screenspace_points.retain_grad()
-        except:
-            pass
+    with stage(profile, "rasterizer"):
+        # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
+        screenspace_points = torch.zeros_like(xyz, dtype=pc.get_anchor.dtype, requires_grad=True, device="cuda") + 0
+        if retain_grad:
+            try:
+                screenspace_points.retain_grad()
+            except:
+                pass
 
-    # Set up rasterization configuration
-    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
-    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+        # Set up rasterization configuration
+        tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+        tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
 
-    raster_settings = GaussianRasterizationSettings(
-        image_height=int(viewpoint_camera.image_height),
-        image_width=int(viewpoint_camera.image_width),
-        tanfovx=tanfovx,
-        tanfovy=tanfovy,
-        bg=bg_color,
-        scale_modifier=scaling_modifier,
-        viewmatrix=viewpoint_camera.world_view_transform,
-        projmatrix=viewpoint_camera.full_proj_transform,
-        sh_degree=1,
-        campos=viewpoint_camera.camera_center,
-        prefiltered=False,
-        debug=pipe.debug
-    )
+        raster_settings = GaussianRasterizationSettings(
+            image_height=int(viewpoint_camera.image_height),
+            image_width=int(viewpoint_camera.image_width),
+            tanfovx=tanfovx,
+            tanfovy=tanfovy,
+            bg=bg_color,
+            scale_modifier=scaling_modifier,
+            viewmatrix=viewpoint_camera.world_view_transform,
+            projmatrix=viewpoint_camera.full_proj_transform,
+            sh_degree=1,
+            campos=viewpoint_camera.camera_center,
+            prefiltered=False,
+            debug=pipe.debug
+        )
 
-    rasterizer = GaussianRasterizer(raster_settings=raster_settings)
-    
-    # Rasterize visible Gaussians to image, obtain their radii (on screen). 
-    rendered_image, radii = rasterizer(
-        means3D = xyz,
-        means2D = screenspace_points,
-        shs = None,
-        colors_precomp = color,
-        opacities = opacity,
-        scales = scaling,
-        rotations = rot,
-        cov3D_precomp = None)
+        rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
-    # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
-    if is_training:
-        return {"render": rendered_image,
-                "viewspace_points": screenspace_points,
-                "visibility_filter" : radii > 0,
-                "radii": radii,
-                "selection_mask": mask,
-                "neural_opacity": neural_opacity,
-                "scaling": scaling,
-                }
-    else:
-        return {"render": rendered_image,
-                "viewspace_points": screenspace_points,
-                "visibility_filter" : radii > 0,
-                "radii": radii,
-                }
+        # Rasterize visible Gaussians to image, obtain their radii (on screen).
+        rendered_image, radii = rasterizer(
+            means3D = xyz,
+            means2D = screenspace_points,
+            shs = None,
+            colors_precomp = color,
+            opacities = opacity,
+            scales = scaling,
+            rotations = rot,
+            cov3D_precomp = None)
+
+        # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
+        if is_training:
+            return {"render": rendered_image,
+                    "viewspace_points": screenspace_points,
+                    "visibility_filter" : radii > 0,
+                    "radii": radii,
+                    "selection_mask": mask,
+                    "neural_opacity": neural_opacity,
+                    "scaling": scaling,
+                    }
+        else:
+            return {"render": rendered_image,
+                    "viewspace_points": screenspace_points,
+                    "visibility_filter" : radii > 0,
+                    "radii": radii,
+                    }
 
 
-def prefilter_voxel(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None):
+def timed_render(view, pc, pipe, background, iteration, *, profile=None, ape_code=-1):
+    """Use the same LOD-to-image interval for FPS and profiling."""
+    if profile is None:
+        torch.cuda.synchronize()
+        start = perf_counter()
+    mask = select_anchors(view, pc, pipe, background, iteration, profile=profile)
+    result = render(view, pc, pipe, background, visible_mask=mask, ape_code=ape_code, profile=profile)
+    if profile is None:
+        torch.cuda.synchronize()
+        return result, perf_counter() - start
+    profile.write(result["visibility_filter"])
+    return result, profile.row["wall_ms"] / 1000
+
+
+def select_anchors(view, pc, pipe, background, iteration, *, level=None, profile=None):
+    """Apply this view's LOD rule before the CUDA visibility test."""
+    with stage(profile, "octree"):
+        with stage(profile, "lod"):
+            if level is None:
+                pc.set_anchor_mask(view.camera_center, iteration, view.resolution_scale)
+            else:
+                pc.set_anchor_mask_perlevel(view.camera_center, view.resolution_scale, level)
+        with stage(profile, "prefilter"):
+            return prefilter_voxel(view, pc, pipe, background, profile=profile)
+
+
+def prefilter_voxel(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None, profile=None):
     """
     Render the scene. 
     
@@ -252,6 +282,8 @@ def prefilter_voxel(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
     means3D = pc.get_anchor[pc._anchor_mask]
+    if profile:
+        profile.row["L"] = means3D.shape[0]
 
     # If precomputed 3d covariance is provided, use it. If not, then it will be computed from
     # scaling / rotation by the rasterizer.

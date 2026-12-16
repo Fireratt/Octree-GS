@@ -169,6 +169,62 @@ python render.py -m <path to trained model> # Generate renderings
 python metrics.py -m <path to trained model> # Compute error metrics on renderings
 ```
 
+## Iteration and rendering profiles
+
+Set `PROFILING = True` in [config.py](config.py) before launching `train.py` or `render.py`.
+Each training iteration or rendered view appends one JSON record to `<model_path>/profiling.jsonl`. Use `phase`, `iteration`,
+`view` and `level` to separate training, validation, post-training renders and standalone renders.
+Only explicit per-level renders set `level`. Profiling defaults to off.
+
+Run the summary from the repository root. Choose the number of warmup records per phase and level.
+
+```bash
+python -m utils.profile_summary <model_path>/profiling.jsonl --phase train --warmup 5
+python -m utils.profile_summary <model_path>/profiling.jsonl --phase render_test --warmup 5
+```
+
+For `--show_level` renders, add `--level 2` to select just LOD 2. The default excludes
+per-level rows. The report gives mean, P50 and P95 per call. Each stage's percentage uses
+its total time divided by the sum of CUDA spans for the selected rows. Training summaries
+also group iterations by scheduled work such as densification, validation and saving.
+
+### Timing boundaries
+
+`wall_ms` measures synchronized elapsed time. A training record starts before GUI polling
+and ends after the last scheduled operation, including optimizer updates and checkpoint I/O.
+It excludes initialization and the record's own histogram readback and JSON write.
+Render records cover LOD selection through the returned image and visibility mask, excluding
+image export and quality metrics. Validation views are timed separately and their cost is
+already included in the parent training iteration.
+
+| Stage | Included work |
+| --- | --- |
+| `octree_ms` | Per-view LOD selection (`lod_ms`) and CUDA anchor prefilter (`prefilter_ms`). `L` counts anchors after LOD selection. |
+| `mlp_ms` | Entire decoder, including feature gathering, view conditioning, MLPs, opacity filtering, packing and Gaussian attribute transforms. |
+| `rasterizer_ms` | Screen-space tensor and rasterizer setup, projection, sorting, blending and visibility mask. |
+| `loss_ms` | Target image transfer, L1, SSIM and scale regularization. |
+| `backward_ms` | The full `loss.backward()` call through the loss, rasterizer and neural decoder. |
+| Other training stages | `setup_ms`, `progress_ms`, `report_ms` or `validation_ms`, `save_ms`, `training_statis_ms`, `densification_ms`, `stats_cleanup_ms`, `optimizer_ms` (including gradient clearing) and `checkpoint_ms` when executed. |
+
+CUDA events measure elapsed time on the current stream, including gaps while the host
+prepares work. Top-level stages plus `other_ms` (time between ranges) sum to `cuda_span_ms`.
+Nested timers are included in their parents. Compare `wall_ms` separately. It includes the
+final device synchronization. TensorBoard's `iteration_wall_ms` reports this full interval
+when profiling is on. The legacy `iter_time` ends after backward.
+
+### Decoder and statistics details
+
+| Question | Fields and units |
+| --- | --- |
+| How much MLP work could be skipped? | Of `N` anchors, `A` survive prefiltering and `B` retain at least one of their `k` offsets. `M` counts offsets with strictly positive opacity after LOD weighting. Compare `B_over_A` with `M_over_Ak`. Bin `j` of `active_offsets_hist` counts anchors retaining exactly `j` offsets. Bin zero gives `inactive_anchors`. |
+| What does dense decoding cost? | CUDA events time `opacity_mlp_ms`, `color_mlp_ms` and `cov_mlp_ms`. `pack_ms` covers concatenation, repetition, masking and splitting. It includes `pack_index_ms` for the masked gather. |
+| How much memory does packing use? | `concatenated_all_bytes` measures the logical size of the 22-column tensor. `pack_logical_read_bytes` and `pack_logical_write_bytes` estimate tensor traffic assuming one source read per output element plus one mask scan. `pack_peak_allocated_delta_bytes` measures the increase from the starting allocation to the PyTorch allocator peak. |
+| What does training write back? | `A_over_N` measures anchor coverage. On statistics iterations, `training_statis_ms` includes mask reconstruction (`stats_mask_ms`) and the two offset updates (`stats_write_ms`). `stats_mask_bytes` counts the three dense masks. `stats_offsets_per_s` divides the number of positive-radius offsets (`positive_radii`) by the time for both updates in seconds. |
+
+Ratios with an empty denominator are logged as zero. Profiling resets the device's peak memory
+counter before packing and reads back counts once per view. For hardware DRAM counters, profile
+the `octree.pack` NVTX range with Nsight Compute in a separate run. Disable profiling for baseline FPS.
+
 ## Results
 
 #### Mip-NeRF 360 Dataset

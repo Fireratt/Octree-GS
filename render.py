@@ -22,11 +22,11 @@ os.system('echo $CUDA_VISIBLE_DEVICES')
 
 from scene import Scene
 import json
-import time
-from gaussian_renderer import render, prefilter_voxel
+from gaussian_renderer import render, select_anchors, timed_render
 import torchvision
 from tqdm import tqdm
 from utils.general_utils import safe_state
+from utils.profiling import start_profile
 from argparse import ArgumentParser
 from arguments import ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import GaussianModel
@@ -44,15 +44,10 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
     per_view_dict = {}
     per_view_level_dict = {}
     for idx, view in enumerate(tqdm(views, desc="Rendering progress")):
-
-        torch.cuda.synchronize(); t0 = time.time()
-
-        gaussians.set_anchor_mask(view.camera_center, iteration, view.resolution_scale)
-        voxel_visible_mask = prefilter_voxel(view, gaussians, pipeline, background)
-        render_pkg = render(view, gaussians, pipeline, background, visible_mask=voxel_visible_mask, ape_code=ape_code)
-        
-        torch.cuda.synchronize(); t1 = time.time()
-        t_list.append(t1-t0)
+        profile = start_profile(model_path, "render_" + name, iteration, view)
+        render_pkg, elapsed = timed_render(view, gaussians, pipeline, background, iteration,
+                                           profile=profile, ape_code=ape_code)
+        t_list.append(elapsed)
 
         rendering = torch.clamp(render_pkg["render"], 0.0, 1.0)
         visible_count = render_pkg["visibility_filter"].sum()  
@@ -64,9 +59,13 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
 
         if show_level:
             for cur_level in range(gaussians.levels):
-                gaussians.set_anchor_mask_perlevel(view.camera_center, view.resolution_scale, cur_level)
-                voxel_visible_mask = prefilter_voxel(view, gaussians, pipeline, background)
-                render_pkg = render(view, gaussians, pipeline, background, visible_mask=voxel_visible_mask, ape_code=ape_code)
+                profile = start_profile(model_path, "render_" + name, iteration, view, level=cur_level)
+                voxel_visible_mask = select_anchors(view, gaussians, pipeline, background, iteration,
+                                                   level=cur_level, profile=profile)
+                render_pkg = render(view, gaussians, pipeline, background, visible_mask=voxel_visible_mask,
+                                    ape_code=ape_code, profile=profile)
+                if profile:
+                    profile.write(render_pkg["visibility_filter"])
                 
                 rendering = render_pkg["render"]
                 visible_count = render_pkg["visibility_filter"].sum()

@@ -19,6 +19,7 @@ from utils.general_utils import inverse_sigmoid, get_expon_lr_func
 from torch import nn
 import os
 from utils.system_utils import mkdir_p
+from utils.profiling import stage
 from plyfile import PlyData, PlyElement
 from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
@@ -242,7 +243,7 @@ class GaussianModel:
         
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_scaling, scaling_modifier, self._rotation)    
-
+    # @Hint: Set Coarse Interval
     def set_coarse_interval(self, coarse_iter, coarse_factor):
         self.coarse_intervals = []
         num_level = self.levels - 1 - self.init_level
@@ -254,7 +255,7 @@ class GaussianModel:
                 interval = a1 * q ** i + temp_interval
                 temp_interval = interval
                 self.coarse_intervals.append(interval)
-
+    # Estimate Distance and level
     def set_level(self, points, cameras, scales, dist_ratio=0.95, init_level=-1, levels=-1):
         all_dist = torch.tensor([]).cuda()
         self.cam_infos = torch.empty(0, 4).float().cuda()
@@ -280,17 +281,21 @@ class GaussianModel:
             self.init_level = int(self.levels/2)
         else:
             self.init_level = init_level
-            
+    # Change the voxel by levels , concate the octree(store it like an array)
     def octree_sample(self, data, init_pos):
+        # @Hint: Sync!
         torch.cuda.synchronize(); t0 = time.time()
         self.positions = torch.empty(0, 3).float().cuda()
         self._level = torch.empty(0).int().cuda() 
         for cur_level in range(self.levels):
+            # Calculate voxel size
             cur_size = self.voxel_size/(float(self.fork) ** cur_level)
+            # Octrer nodes's new position; calculte the average? 
             new_positions = torch.unique(torch.round((data - init_pos) / cur_size), dim=0) * cur_size + init_pos
             new_level = torch.ones(new_positions.shape[0], dtype=torch.int, device="cuda") * cur_level
             self.positions = torch.concat((self.positions, new_positions), dim=0)
             self._level = torch.concat((self._level, new_level), dim=0)
+        # @Hint: Sync! And Calculate the time
         torch.cuda.synchronize(); t1 = time.time()
         time_diff = t1 - t0
         print(f"Building octree time: {int(time_diff // 60)} min {time_diff % 60} sec")
@@ -338,7 +343,7 @@ class GaussianModel:
         rots = torch.zeros((self.positions.shape[0], 4), device="cuda")
         rots[:, 0] = 1
         opacities = inverse_sigmoid(0.1 * torch.ones((self.positions.shape[0], 1), dtype=torch.float, device="cuda"))
-
+        # @INIT.
         self._anchor = nn.Parameter(self.positions.requires_grad_(True))
         self._offset = nn.Parameter(offsets.requires_grad_(True))
         self._anchor_feat = nn.Parameter(anchors_feat.requires_grad_(True))
@@ -381,7 +386,7 @@ class GaussianModel:
         weed_mask = (visible_count > self.visible_threshold)
         mean_visible = torch.mean(visible_count)
         return anchor_positions[weed_mask], anchor_levels[weed_mask], mean_visible, weed_mask
-
+    # Scan the anchor table. 
     def set_anchor_mask(self, cam_center, iteration, resolution_scale):
         anchor_pos = self._anchor + (self.voxel_size/2) / (float(self.fork) ** self._level)
         dist = torch.sqrt(torch.sum((anchor_pos - cam_center)**2, dim=1)) * resolution_scale
@@ -543,7 +548,7 @@ class GaussianModel:
                         np.asarray(plydata.elements[0]["y"]),
                         np.asarray(plydata.elements[0]["z"])),  axis=1).astype(np.float32)
         
-        levels = np.asarray(plydata.elements[0]["level"])[... ,np.newaxis].astype(np.int)
+        levels = np.asarray(plydata.elements[0]["level"])[..., np.newaxis].astype(int)
         extra_levels = np.asarray(plydata.elements[0]["extra_level"])[... ,np.newaxis].astype(np.float32)
         self.voxel_size = torch.tensor(plydata.elements[0]["info"][0]).float()
         self.standard_dist = torch.tensor(plydata.elements[0]["info"][1]).float()
@@ -631,7 +636,7 @@ class GaussianModel:
 
 
     # statis grad information to guide liftting. 
-    def training_statis(self, viewspace_point_tensor, opacity, update_filter, offset_selection_mask, anchor_visible_mask):
+    def training_statis(self, viewspace_point_tensor, opacity, update_filter, offset_selection_mask, anchor_visible_mask, profile=None):
         # update opacity stats
         temp_opacity = opacity.clone().view(-1).detach()
         temp_opacity[temp_opacity<0] = 0
@@ -643,15 +648,19 @@ class GaussianModel:
         self.anchor_demon[anchor_visible_mask] += 1
 
         # update neural gaussian statis
-        anchor_visible_mask = anchor_visible_mask.unsqueeze(dim=1).repeat([1, self.n_offsets]).view(-1)
-        combined_mask = torch.zeros_like(self.offset_gradient_accum, dtype=torch.bool).squeeze(dim=1)
-        combined_mask[anchor_visible_mask] = offset_selection_mask
-        temp_mask = combined_mask.clone()
-        combined_mask[temp_mask] = update_filter
-        
+        with stage(profile, "stats_mask"):
+            anchor_visible_mask = anchor_visible_mask.unsqueeze(dim=1).repeat([1, self.n_offsets]).view(-1)
+            combined_mask = torch.zeros_like(self.offset_gradient_accum, dtype=torch.bool).squeeze(dim=1)
+            combined_mask[anchor_visible_mask] = offset_selection_mask
+            temp_mask = combined_mask.clone()
+            combined_mask[temp_mask] = update_filter
+
         grad_norm = torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
-        self.offset_gradient_accum[combined_mask] += grad_norm
-        self.offset_denom[combined_mask] += 1
+        with stage(profile, "stats_write"):
+            self.offset_gradient_accum[combined_mask] += grad_norm
+            self.offset_denom[combined_mask] += 1
+        if profile:
+            profile.row["stats_mask_bytes"] = anchor_visible_mask.nbytes + combined_mask.nbytes + temp_mask.nbytes
         
     def _prune_anchor_optimizer(self, mask):
         optimizable_tensors = {}

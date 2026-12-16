@@ -1,26 +1,35 @@
 name: octree-gs
+# Linux x86_64, using the existing CUDA 12.4 toolkit for both local extensions.
+# From the repository root on the RTX 3090 host:
+# CUDA_HOME=/usr/local/cuda-12.4 TORCH_CUDA_ARCH_LIST=8.6 MAX_JOBS=4 conda env create -f environment.yml
 channels:
   - pytorch
-  - pyg
-  - conda-forge
+  - nvidia
   - defaults
 dependencies:
-  - cudatoolkit=11.6
-  - plyfile=0.8.1
-  - python=3.7.13
-  - pip=22.3.1
-  - pytorch=1.12.1
-  - torchaudio=0.12.1
-  - torchvision=0.13.1
-  - pytorch-scatter
+  - python=3.10
+  - pytorch=2.5.1=*cuda12.4*
+  - pytorch-cuda=12.4
+  - torchvision=0.20.1
+  - torchaudio=2.5.1
+  - mkl<2024.1
+  - numpy=1.26.4
+  # Both setup.py files import torch during metadata generation.
+  - pip>=24,<25.3
+  - setuptools=75.8.0
+  - wheel=0.45.1
+  - ninja
   - tqdm
   - pip:
+    - --find-links https://data.pyg.org/whl/torch-2.5.0+cu124.html
+    - torch-scatter==2.1.2+pt25cu124
+    - plyfile==1.1.2
     - einops
     - wandb
     - lpips
     - laspy
     - jaxtyping
     - colorama
-    - opencv-python
+    - opencv-python==4.11.0.86
     - submodules/diff-gaussian-rasterization
     - submodules/simple-knn
